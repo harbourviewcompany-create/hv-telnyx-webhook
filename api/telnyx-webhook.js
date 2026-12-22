@@ -1,10 +1,46 @@
 // Simple auto-reply webhook for Telnyx on Vercel
+import crypto from "node:crypto";
+
+// Verify Telnyx's Ed25519 signature over `timestamp|rawBody`. Fails closed.
+function isFromTelnyx(req, raw) {
+  const publicKey = process.env.TELNYX_PUBLIC_KEY;
+  const signature = req.headers["telnyx-signature-ed25519"];
+  const timestamp = req.headers["telnyx-timestamp"];
+  if (!publicKey || !signature || !timestamp) return false;
+  if (!(Math.abs(Date.now() / 1000 - Number(timestamp)) <= 300)) return false;
+  try {
+    const key = crypto.createPublicKey({
+      key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(publicKey, "base64")]),
+      format: "der",
+      type: "spki",
+    });
+    const signed = Buffer.concat([Buffer.from(`${timestamp}|`), raw]);
+    return crypto.verify(null, signed, key, Buffer.from(signature, "base64"));
+  } catch {
+    return false;
+  }
+}
+
 export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).send("POST only");
 
-  // Telnyx posts JSON; in Vercel it should already be parsed,
-  // but handle both string/object to be safe.
-  const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body || {});
+  // Read the raw bytes before anything touches req.body: the signature covers them exactly.
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 100_000) return res.status(413).send("Too large");
+    chunks.push(Buffer.from(chunk));
+  }
+  const raw = Buffer.concat(chunks);
+  if (!isFromTelnyx(req, raw)) return res.status(401).send("Invalid signature");
+
+  let body;
+  try {
+    body = JSON.parse(raw.toString("utf8"));
+  } catch {
+    return res.status(400).send("Invalid JSON");
+  }
   const event = body?.data?.event_type;
 
   try {
